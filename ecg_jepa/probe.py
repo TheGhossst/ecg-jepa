@@ -166,7 +166,12 @@ def train_head(
     with torch.no_grad():
         test_scores = torch.sigmoid(head(test_x)).cpu().numpy()
     test_auc, per_class = macro_auc(test_y.numpy(), test_scores)
-    return {"val_auc": best_val, "test_auc": test_auc, "per_class": per_class}
+    return {
+        "val_auc": best_val,
+        "test_auc": test_auc,
+        "per_class": per_class,
+        "test_scores": test_scores,
+    }
 
 
 def format_result(name: str, result: dict) -> str:

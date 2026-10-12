@@ -185,8 +185,34 @@ def resolve_ptbxl_root(root: str | Path) -> Path:
     )
 
 
-def read_record(root: Path, relative: str, signal_length: int) -> torch.Tensor:
-    """Load one 100 Hz record as (8, signal_length), z-scored per lead."""
+def apply_lead_scale(signal: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
+    """One mean and one standard deviation per lead, shared across recordings.
+
+    `signal` is (leads, time). This is not the per-recording z-score: a
+    recording with twice the voltage stays twice as large.
+    """
+    center = np.asarray(mean, dtype=np.float64).reshape(-1, 1)
+    width = np.asarray(std, dtype=np.float64).reshape(-1, 1)
+    if center.shape[0] != signal.shape[0] or width.shape[0] != signal.shape[0]:
+        raise ValueError(
+            f"scale length {center.shape[0]} does not match {signal.shape[0]} leads"
+        )
+    scaled = (np.asarray(signal, dtype=np.float64) - center) / np.maximum(width, 1e-6)
+    return np.ascontiguousarray(scaled, dtype=np.float32)
+
+
+def read_record(
+    root: Path,
+    relative: str,
+    signal_length: int,
+    lead_scale: tuple[np.ndarray, np.ndarray] | None = None,
+) -> torch.Tensor:
+    """Load one 100 Hz record as (8, signal_length).
+
+    The default divides each lead by its own standard deviation. `lead_scale`
+    is a mean and standard deviation fit on folds 1–8, applied unchanged to
+    every fold.
+    """
     import wfdb
 
     record = str(root / relative)
@@ -197,7 +223,11 @@ def read_record(root: Path, relative: str, signal_length: int) -> torch.Tensor:
             f"{record} is {sample_rate} Hz; this model uses records100 (100 Hz)"
         )
     leads = select_independent_leads(signal, list(fields["sig_name"]))
-    leads = zscore_leads(fit_length(leads, signal_length))
+    leads = fit_length(leads, signal_length)
+    if lead_scale is None:
+        leads = zscore_leads(leads)
+    else:
+        leads = apply_lead_scale(leads, lead_scale[0], lead_scale[1])
     return torch.from_numpy(np.ascontiguousarray(leads, dtype=np.float32))
 
 
@@ -214,9 +244,16 @@ def _fold_frame(root: Path, folds: tuple[int, ...]) -> pd.DataFrame:
 class PTBXLDataset(Dataset):
     """100 Hz PTB-XL records from a local 1.0.3 tree. Labels are not read."""
 
-    def __init__(self, root: str | Path, folds: tuple[int, ...], signal_length: int):
+    def __init__(
+        self,
+        root: str | Path,
+        folds: tuple[int, ...],
+        signal_length: int,
+        lead_scale: tuple[np.ndarray, np.ndarray] | None = None,
+    ):
         self.root = resolve_ptbxl_root(root)
         self.signal_length = signal_length
+        self.lead_scale = lead_scale
         self.frame = _fold_frame(self.root, folds)
 
     def __len__(self) -> int:
@@ -224,15 +261,22 @@ class PTBXLDataset(Dataset):
 
     def __getitem__(self, index: int) -> torch.Tensor:
         relative = str(self.frame.loc[index, "filename_lr"])
-        return read_record(self.root, relative, self.signal_length)
+        return read_record(self.root, relative, self.signal_length, self.lead_scale)
 
 
 class PTBXLLabeledDataset(Dataset):
     """Same recordings as `PTBXLDataset`, plus a 5-way multi-hot superclass label."""
 
-    def __init__(self, root: str | Path, folds: tuple[int, ...], signal_length: int):
+    def __init__(
+        self,
+        root: str | Path,
+        folds: tuple[int, ...],
+        signal_length: int,
+        lead_scale: tuple[np.ndarray, np.ndarray] | None = None,
+    ):
         self.root = resolve_ptbxl_root(root)
         self.signal_length = signal_length
+        self.lead_scale = lead_scale
         self.frame = _fold_frame(self.root, folds)
         mapping = diagnostic_superclass_map(self.root)
         self.labels = np.stack(
@@ -244,7 +288,7 @@ class PTBXLLabeledDataset(Dataset):
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         relative = str(self.frame.loc[index, "filename_lr"])
-        signal = read_record(self.root, relative, self.signal_length)
+        signal = read_record(self.root, relative, self.signal_length, self.lead_scale)
         label = torch.from_numpy(self.labels[index])
         return signal, label
 
@@ -255,6 +299,7 @@ def make_dataloader(
     synthetic: bool,
     data_dir: str | None,
     pin_memory: bool = False,
+    lead_scale: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> DataLoader:
     if split not in SPLIT_FOLDS:
         raise ValueError(
@@ -267,7 +312,7 @@ def make_dataloader(
     else:
         if not data_dir:
             raise ValueError("pass --data-dir pointing at PTB-XL, or use --synthetic")
-        dataset = PTBXLDataset(data_dir, SPLIT_FOLDS[split], cfg.signal_length)
+        dataset = PTBXLDataset(data_dir, SPLIT_FOLDS[split], cfg.signal_length, lead_scale)
     return DataLoader(
         dataset,
         batch_size=cfg.batch_size,

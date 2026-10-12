@@ -41,20 +41,23 @@ def save_checkpoint(
     step: int,
     cfg: Config,
     loss: float,
+    lead_scale: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "context_encoder": model.context_encoder.state_dict(),
-            "target_encoder": model.target_encoder.state_dict(),
-            "predictor": model.predictor.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "step": step,
-            "config": cfg.__dict__,
-            "loss": loss,
-        },
-        path,
-    )
+    payload = {
+        "context_encoder": model.context_encoder.state_dict(),
+        "target_encoder": model.target_encoder.state_dict(),
+        "predictor": model.predictor.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "step": step,
+        "config": cfg.__dict__,
+        "loss": loss,
+    }
+    if lead_scale is not None:
+        mean, std = lead_scale
+        payload["lead_mean"] = torch.as_tensor(mean, dtype=torch.float32).cpu()
+        payload["lead_std"] = torch.as_tensor(std, dtype=torch.float32).cpu()
+    torch.save(payload, path)
 
 
 @torch.no_grad()
@@ -74,6 +77,32 @@ def evaluate(model: JEPA, loader: torch.utils.data.DataLoader, device: torch.dev
     return sum(losses) / len(losses), sum(stds) / len(stds)
 
 
+def _load_training_state(
+    model: JEPA,
+    optimizer: torch.optim.Optimizer,
+    path: Path,
+    steps_per_epoch: int,
+    device: torch.device,
+) -> tuple[int, float]:
+    """Restore weights, optimizer, and the completed step count."""
+    blob = torch.load(path, map_location="cpu", weights_only=False)
+    model.context_encoder.load_state_dict(blob["context_encoder"])
+    model.target_encoder.load_state_dict(blob["target_encoder"])
+    model.predictor.load_state_dict(blob["predictor"])
+    optimizer.load_state_dict(blob["optimizer"])
+    for state in optimizer.state.values():
+        for key, value in state.items():
+            if torch.is_tensor(value):
+                state[key] = value.to(device)
+    step = int(blob["step"])
+    if steps_per_epoch <= 0 or step % steps_per_epoch != 0:
+        raise RuntimeError(
+            f"{path} step {step} is not on an epoch boundary of {steps_per_epoch}"
+        )
+    print(f"resuming {path} at epoch {step // steps_per_epoch} step {step}", flush=True)
+    return step, float(blob["loss"])
+
+
 def run(
     cfg: Config,
     data_dir: str | None = None,
@@ -81,12 +110,18 @@ def run(
     max_steps: int | None = None,
     device: str | None = None,
     val_batches: int = 8,
+    lead_scale: tuple[np.ndarray, np.ndarray] | None = None,
+    resume_from: Path | None = None,
 ) -> Path:
     set_seed(cfg.seed)
     torch_device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     pin_memory = torch_device.type == "cuda"
-    train_loader = make_dataloader(cfg, "train", synthetic, data_dir, pin_memory=pin_memory)
-    val_loader = make_dataloader(cfg, "val", synthetic, data_dir, pin_memory=pin_memory)
+    train_loader = make_dataloader(
+        cfg, "train", synthetic, data_dir, pin_memory=pin_memory, lead_scale=lead_scale
+    )
+    val_loader = make_dataloader(
+        cfg, "val", synthetic, data_dir, pin_memory=pin_memory, lead_scale=lead_scale
+    )
     steps_per_epoch = len(train_loader)
     if steps_per_epoch == 0:
         raise RuntimeError("training loader is empty; lower batch_size or add records")
@@ -102,11 +137,17 @@ def run(
     ckpt_dir = Path(cfg.ckpt_dir)
     last_path = ckpt_dir / "last.pt"
     step = 0
+    start_epoch = 0
     last_loss = float("nan")
+    if resume_from is not None:
+        step, last_loss = _load_training_state(
+            model, optimizer, resume_from, steps_per_epoch, torch_device
+        )
+        start_epoch = step // steps_per_epoch
     stopped_early = False
     model.train()
 
-    for epoch in range(cfg.epochs):
+    for epoch in range(start_epoch, cfg.epochs):
         for batch in train_loader:
             if max_steps is not None and step >= max_steps:
                 stopped_early = True
@@ -135,7 +176,9 @@ def run(
             f"val epoch {epoch} loss {val_loss:.4f} embed_std {val_std:.4f}",
             flush=True,
         )
-        save_checkpoint(ckpt_dir / f"epoch_{epoch:03d}.pt", model, optimizer, step, cfg, last_loss)
+        save_checkpoint(
+            ckpt_dir / f"epoch_{epoch:03d}.pt", model, optimizer, step, cfg, last_loss, lead_scale
+        )
 
     if stopped_early:
         val_loss, val_std = evaluate(model, val_loader, torch_device, val_batches)
@@ -143,7 +186,7 @@ def run(
             f"val end loss {val_loss:.4f} embed_std {val_std:.4f}",
             flush=True,
         )
-    save_checkpoint(last_path, model, optimizer, step, cfg, last_loss)
+    save_checkpoint(last_path, model, optimizer, step, cfg, last_loss, lead_scale)
     return last_path
 
 
