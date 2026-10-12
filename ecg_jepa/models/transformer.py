@@ -85,8 +85,10 @@ class LeadMixer(nn.Module):
 class Encoder(nn.Module):
     """Patch embed, learned 1D positions, then transformer blocks.
 
-    `keep_idx` selects visible time patches. None means the full recording,
-    which is what the target encoder uses.
+    `keep_idx` selects visible time patches. None means every patch in `x`.
+    `patch_offset` is the first patch's index in the full recording, so a
+    shorter crop still uses the positions it occupied. It stays 0 for a
+    full recording and for the masked JEPA path.
 
     `token_mode="temporal"` mixes leads inside the patch convolution.
     `token_mode="per_lead"` patches each lead, drops masked times, then mixes
@@ -134,9 +136,26 @@ class Encoder(nn.Module):
             tokens = tokens.index_select(2, keep_idx)
         return self.lead_mixer(tokens)
 
-    def forward(self, x: torch.Tensor, keep_idx: torch.Tensor | None = None) -> torch.Tensor:
-        positions = self.pos_embed if keep_idx is None else self.pos_embed[:, keep_idx]
-        tokens = self.embed(x, keep_idx) + positions
+    def forward(
+        self,
+        x: torch.Tensor,
+        keep_idx: torch.Tensor | None = None,
+        patch_offset: int = 0,
+    ) -> torch.Tensor:
+        tokens = self.embed(x, keep_idx)
+        if keep_idx is not None and patch_offset != 0:
+            raise ValueError("patch_offset applies to a crop, not to a masked full recording")
+        if keep_idx is not None:
+            positions = self.pos_embed[:, keep_idx]
+        else:
+            end = patch_offset + tokens.shape[1]
+            if patch_offset < 0 or end > self.pos_embed.shape[1]:
+                raise ValueError(
+                    f"patch_offset {patch_offset} with {tokens.shape[1]} tokens "
+                    f"does not fit {self.pos_embed.shape[1]} positions"
+                )
+            positions = self.pos_embed[:, patch_offset:end]
+        tokens = tokens + positions
         for block in self.blocks:
             tokens = block(tokens)
         return self.norm(tokens)

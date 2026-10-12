@@ -1,0 +1,112 @@
+{
+  "experiment": "A",
+  "crop_samples": 250,
+  "eval_starts": [
+    0,
+    125,
+    250,
+    375,
+    500,
+    625,
+    750
+  ],
+  "eval_stride": 125,
+  "normalization": "per-recording z-score on the full 10 s recording, then crop",
+  "pooling": "mean",
+  "bar": 0.015,
+  "seeds": [
+    {
+      "seed": 0,
+      "ckpt": "checkpoints\\run1\\last.pt",
+      "crop_auc": 0.8158723943698025,
+      "full_record_auc": 0.8138329657053479,
+      "delta": 0.0020394286644546122,
+      "val_auc": 0.8286590840629495,
+      "per_class": {
+        "NORM": 0.8939195580612206,
+        "MI": 0.7824106354810239,
+        "STTC": 0.8654530013722979,
+        "CD": 0.7890041601910466,
+        "HYP": 0.7485746167434232
+      }
+    },
+    {
+      "seed": 1,
+      "ckpt": "checkpoints\\temporal\\seed_1\\last.pt",
+      "crop_auc": 0.8218550330861035,
+      "full_record_auc": 0.8204603882518071,
+      "delta": 0.0013946448342964102,
+      "val_auc": 0.8311341838338999,
+      "per_class": {
+        "NORM": 0.9007210093289778,
+        "MI": 0.78158759929391,
+        "STTC": 0.8886630339114382,
+        "CD": 0.783443813729578,
+        "HYP": 0.754859709166614
+      }
+    },
+    {
+      "seed": 2,
+      "ckpt": "checkpoints\\temporal\\seed_2\\last.pt",
+      "crop_auc": 0.8205302163110264,
+      "full_record_auc": 0.8214983069105983,
+      "delta": -0.0009680905995719247,
+      "val_auc": 0.8349293025753625,
+      "per_class": {
+        "NORM": 0.8979664594027604,
+        "MI": 0.7735381729920565,
+        "STTC": 0.8896896821281949,
+        "CD": 0.7865497422387324,
+        "HYP": 0.7549070247933884
+      }
+    },
+    {
+      "seed": 3,
+      "ckpt": "checkpoints\\temporal\\seed_3\\last.pt",
+      "crop_auc": 0.8167927310198231,
+      "full_record_auc": 0.8161371460057605,
+      "delta": 0.0006555850140625985,
+      "val_auc": 0.8284989709696925,
+      "per_class": {
+        "NORM": 0.8922185646238769,
+        "MI": 0.780808693733451,
+        "STTC": 0.8737955196018848,
+        "CD": 0.789120247526629,
+        "HYP": 0.7480206296132736
+      }
+    },
+    {
+      "seed": 4,
+      "ckpt": "checkpoints\\temporal\\seed_4\\last.pt",
+      "crop_auc": 0.8253638796798033,
+      "full_record_auc": 0.8268622461238241,
+      "delta": -0.0014983664440207933,
+      "val_auc": 0.8387804924145321,
+      "per_class": {
+        "NORM": 0.9026187563324799,
+        "MI": 0.7752504413062665,
+        "STTC": 0.892603669151453,
+        "CD": 0.7998938630074675,
+        "HYP": 0.7564526686013501
+      }
+    }
+  ],
+  "decision": {
+    "mean": 0.0003246402938441806,
+    "std": 0.0015157044574638477,
+    "above_bar": false,
+    "above_spread": false,
+    "passed": false,
+    "mean_std": "0.0003 \u00b1 0.0015",
+    "paired": [
+      0.002,
+      0.0014,
+      -0.001,
+      0.0007,
+      -0.0015
+    ],
+    "crop": "0.8201 \u00b1 0.0039",
+    "full_record": "0.8198 \u00b1 0.0051"
+  },
+  "interpretation": "The crop window does not clear both bars. The full-record protocol stays for Experiment B. The head is not retuned. This says the 2.5 s window does not hide this frozen encoder's macro AUC. It says nothing about hypertrophy. Experiment C, CroPA, and a larger encoder stay off. Experiment B is next."
+}
