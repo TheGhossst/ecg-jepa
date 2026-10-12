@@ -8,12 +8,14 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch import nn
 
 from ecg_jepa.config import Config
 from ecg_jepa.downstream import positive_subset_auc, remove_head_directions
 from ecg_jepa.data.ptbxl import (
     SUPERCLASSES,
     SyntheticECG,
+    apply_lead_scale,
     encode_named_labels,
     encode_superclasses,
     fit_length,
@@ -45,6 +47,9 @@ from ecg_jepa.hyp_voltage import (
     peak_r_amplitude,
 )
 from ecg_jepa.low_label import budget_count, budget_indices, clears_seed_spread
+from ecg_jepa.crops import EVAL_STARTS, crop_decision, patch_aligned_starts
+from ecg_jepa.dataset_scale import passes_screen
+from ecg_jepa.models.transformer import Encoder
 from ecg_jepa.models.jepa import (
     JEPA,
     block_length_bounds,
@@ -80,6 +85,17 @@ class DataTests(unittest.TestCase):
         chosen = select_independent_leads(signal, names)
         self.assertEqual(chosen.shape, (8, 1))
         self.assertTrue(np.allclose(chosen[:, 0], [0, 1, 6, 7, 8, 9, 10, 11]))
+
+    def test_dataset_scale_keeps_voltage_that_zscore_removes(self):
+        signal = np.ones((8, 20), dtype=np.float32)
+        signal[0] = np.linspace(-1.0, 1.0, 20, dtype=np.float32)
+        doubled = signal * 2
+        self.assertTrue(np.allclose(zscore_leads(signal), zscore_leads(doubled), atol=1e-5))
+        mean = signal.mean(axis=1)
+        std = signal.std(axis=1)
+        scaled = apply_lead_scale(signal, mean, std)
+        scaled_double = apply_lead_scale(doubled, mean, std)
+        self.assertGreater(float(np.abs(scaled_double[0]).max()), float(np.abs(scaled[0]).max()) + 0.5)
 
     def test_zscore_is_per_lead_and_finite_when_flat(self):
         signal = np.ones((8, 20), dtype=np.float32)
@@ -481,6 +497,54 @@ class HypVoltageTests(unittest.TestCase):
         self.assertEqual(hyp_gap_reason(True, False), "scale")
         self.assertEqual(hyp_gap_reason(False, True), "temporal_zscore")
         self.assertEqual(hyp_gap_reason(False, False), "sample_size")
+
+
+class CropTests(unittest.TestCase):
+    def test_eval_starts_sit_on_training_crops(self):
+        starts = patch_aligned_starts(1000, 25, 250)
+        self.assertEqual(starts[0], 0)
+        self.assertEqual(starts[-1], 750)
+        self.assertEqual(len(starts), 31)
+        for start in EVAL_STARTS:
+            self.assertIn(start, starts)
+        self.assertEqual(EVAL_STARTS[-1] - EVAL_STARTS[0], 125 * (len(EVAL_STARTS) - 1))
+
+    def test_crop_uses_the_absolute_position_slice(self):
+        cfg = _small_cfg()
+        encoder = Encoder(
+            n_leads=cfg.n_leads,
+            n_patches=cfg.n_patches,
+            patch_size=cfg.patch_size,
+            dim=cfg.enc_dim,
+            depth=cfg.enc_depth,
+            heads=cfg.enc_heads,
+            mlp_ratio=cfg.mlp_ratio,
+        )
+        encoder.blocks = nn.ModuleList([nn.Identity() for _ in encoder.blocks])
+        encoder.norm = nn.Identity()
+        signal = torch.randn(2, cfg.n_leads, cfg.signal_length)
+        offset = 10
+        width = 10 * cfg.patch_size
+        crop = signal[:, :, offset * cfg.patch_size : offset * cfg.patch_size + width]
+        out = encoder(crop, patch_offset=offset)
+        expected = encoder.patch_embed(signal)[:, offset : offset + 10]
+        expected = expected + encoder.pos_embed[:, offset : offset + 10]
+        self.assertTrue(torch.allclose(out, expected))
+        with self.assertRaises(ValueError):
+            encoder(crop, patch_offset=35)
+
+    def test_crop_pass_needs_the_bar_and_the_seed_spread(self):
+        self.assertTrue(crop_decision([0.02, 0.02, 0.02, 0.02, 0.02])["passed"])
+        self.assertFalse(crop_decision([0.01, 0.01, 0.01, 0.01, 0.01])["passed"])
+        inside = crop_decision([0.05, 0.00, 0.05, -0.02, 0.02])
+        self.assertTrue(inside["above_bar"])
+        self.assertFalse(inside["above_spread"])
+        self.assertFalse(inside["passed"])
+
+    def test_scale_screen_needs_macro_and_a_higher_pure_hyp(self):
+        self.assertTrue(passes_screen(0.814, 0.583, 0.814))
+        self.assertFalse(passes_screen(0.813, 0.70, 0.814))
+        self.assertFalse(passes_screen(0.90, 0.582, 0.814))
 
 
 if __name__ == "__main__":
