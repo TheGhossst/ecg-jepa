@@ -4,7 +4,7 @@ Learn useful ECG representations without labels. A context encoder sees the visi
 
 This repository is a small, testable core on [PTB-XL](https://physionet.org/content/ptb-xl/1.0.3/) version 1.0.3 (Wagner et al., 2020, 2022). It is not a port of ECG-JEPA (Kim, 2024) or of the JEPA pretraining study of Weimann and Conrad (2025).
 
-Planned work is tracked in [TODO.md](TODO.md).
+Planned work is tracked in [TODO.md](TODO.md). Pass/fail bars for the current scale and window experiments are in [RESEARCH.md](RESEARCH.md).
 
 ## Model
 
@@ -20,10 +20,20 @@ Pretraining uses the official folds 1–8 and ignores diagnostic labels (Wagner 
 ecg_jepa/
   config.py          # defaults (patch size, dims, LR, folds via data module)
   train.py           # pretrain loop and CLI
+  dataset_scale.py   # Experiment B: one lead scale from folds 1–8
+  crops.py           # Experiment A: 2.5 s crops on a frozen encoder
+  dual_scale.py      # supervised QRS/ST conv, dataset scale
+  queries.py         # five class queries on frozen dataset-scale tokens
+  logsumexp.py       # fine-tune with log-sum-exp over time tokens
+  thresholds.py      # per-class cutoffs and five-seed conv ensemble
+  finetune.py        # encoder + linear head (mean or log-sum-exp pool)
+  probe.py           # frozen linear probe and token cache
   data/ptbxl.py      # PTB-XL loader and synthetic fallback
   models/
     jepa.py          # context/target encoders, predictor, EMA, loss
     transformer.py   # patch embed + transformer blocks
+    dual_conv.py     # two-timescale conv classifier
+    queries.py       # one attention query per superclass
 tests/
   test_jepa.py       # unit tests (synthetic data)
 ```
@@ -215,6 +225,75 @@ Precision is the share of positive calls that are truly that condition. Recall i
 
 Hypertrophy is the weak identification. Fold 10 has 262 HYP recordings out of 2198, so never calling HYP is already 0.881 accurate, and the head's HYP accuracy is 0.905 ± 0.002. It calls about one third of those 262 recordings (recall 0.335 ± 0.008). When it does call HYP, 0.714 ± 0.015 of those calls are hypertrophy. On the 56 hypertrophy-only recordings, the full five-label call is right for 0.096 ± 0.037. Epoch selection stays macro AUC.
 
+## Dataset-level scale
+
+The default loader z-scores each lead inside every recording before the patch embedding. Weimann and Conrad normalize with one mean and one standard deviation per lead on the training partition. Experiment B fits that scale on folds 1–8 only, in millivolts after the same crop, and applies it to folds 9 and 10. Checkpoints are written under `checkpoints/dataset_scale/seed_<n>/` with the eight means and standard deviations stored beside the weights.
+
+### 2.5 s crops (Experiment A)
+
+No new pretraining. The five temporal checkpoints stay frozen. A 2.5 s window is meant to match the evaluation protocol in Weimann and Conrad without changing voltage normalization.
+
+The crop probe is 0.8201 ± 0.0039 and the locked full-record probe is 0.8198 ± 0.0051. Paired crop-minus-full differences are +0.0020, +0.0014, −0.0010, +0.0007, −0.0015. The mean is +0.0003 ± 0.0015, below the 0.015 bar and inside the seed spread, so the full 10 s protocol stays for the scale run. Written to `logs/crops.json`.
+
+```bash
+python -m ecg_jepa.crops --data-dir dataset --seeds 0,1,2,3,4
+```
+
+### Frozen probe on dataset scale (Experiment B)
+
+Five new pretraining runs, same `Config` as the temporal encoder except for the input scale. The frozen mean-pool linear head scores fold 10 at macro AUC 0.8352 ± 0.0050. Paired gains over the locked z-scored probe are +0.0155, +0.0133, +0.0147, +0.0267, +0.0067. The mean is +0.0154 ± 0.0072, above its sample spread and positive on every seed. Pure hypertrophy is 0.7421 ± 0.0185. Paired gains there are +0.1517, +0.1850, +0.1722, +0.2000, +0.1599. The mean is +0.1737 ± 0.0193.
+
+A randomly initialized encoder on the same scale and the same linear head scores macro AUC 0.7648 ± 0.0058 and pure hypertrophy 0.7639 ± 0.0142. The voltage that separated isolated hypertrophy in millivolts is already visible after the database scale. Pretraining raises macro AUC by about 0.07 over that random encoder but does not beat it on pure hypertrophy. The shape-plus-amplitude tokenizer in Experiment C stays off. Full numbers are in `logs/dataset_scale_seeds.json`.
+
+```bash
+python -m ecg_jepa.dataset_scale --data-dir dataset
+python -m ecg_jepa.dataset_scale --data-dir dataset --follow-up
+```
+
+### Dual-timescale conv from scratch
+
+A supervised baseline with no JEPA weights: a QRS-width stack (80–120 ms) and an ST-width stack (200–400 ms) on each lead, mean and max pool per branch, then five logits. Inputs use the same dataset-level scale. Fold 9 chooses the epoch. Fold 10 macro AUC is 0.9101 ± 0.0011. Per-class HYP AUC is about 0.89–0.90. That is above the locked JEPA fine-tune at 0.872 ± 0.003, which still trains on per-recording z-score inputs, so the two numbers are not a paired comparison.
+
+```bash
+python -m ecg_jepa.dual_scale --data-dir dataset --seeds 0,1,2,3,4
+```
+
+### Class queries on frozen dataset-scale tokens
+
+The dataset-scale target encoder stays frozen. Five learned queries softmax over time, each with its own readout. Only the queries train. Fold-10 macro AUC is 0.8365 ± 0.0047. Mean off-diagonal cosine similarity of the five attention maps is 0.9996 ± 0.0001 on the chosen epoch, so the maps are nearly identical across classes even when macro AUC rises over mean pooling on the same checkpoints. HYP AUC reaches about 0.81–0.83 per seed. Written to `logs/queries.json`.
+
+```bash
+python -m ecg_jepa.queries --data-dir dataset --seeds 0,1,2,3,4
+```
+
+### Log-sum-exp fine-tune
+
+The locked fine-tune mean-pools tokens. An alternate head applies a linear layer at every 250 ms token and pools with log-sum-exp, so one local patch can mark the recording positive. Inputs use dataset-level scale. The temporal checkpoint still loads because the patch size is unchanged. A matched from-scratch run uses the same pool.
+
+```bash
+python -m ecg_jepa.logsumexp --data-dir dataset --seeds 0,1,2,3,4
+```
+
+Results land in `logs/logsumexp.json` when the run finishes.
+
+### Thresholds on the dual-scale conv
+
+Macro AUC is threshold-free. For identification, each class can use its own cutoff chosen on fold 9. Rules are a fixed 0.5, F1 maximization, or Youden's J. A tie goes to the cutoff closest to 0.5, then to the higher cutoff. The five conv seeds can also be averaged in probability space; ensemble cutoffs are chosen on that average using fold 9 only.
+
+Five-seed exact-match accuracy (all five labels correct) and HYP recall:
+
+| Rule | Exact-match | HYP recall | Ensemble exact |
+| --- | --- | --- | --- |
+| Fixed 0.5 | 0.572 ± 0.0082 | 0.462 ± 0.062 | 0.586 |
+| F1 on fold 9 | 0.549 ± 0.0044 | 0.627 ± 0.031 | 0.571 |
+| Youden on fold 9 | 0.453 ± 0.0076 | 0.799 ± 0.026 | 0.455 |
+
+The probability ensemble macro AUC on fold 10 is 0.914. Written to `logs/thresholds.json`.
+
+```bash
+python -m ecg_jepa.thresholds
+```
+
 ## Tests
 
 ```bash
@@ -228,6 +307,7 @@ python -m unittest discover -s tests -v
 - Tiny encoder, 100 Hz, PTB-XL folds 1–8 only. Learning rate is `1e-3` and drop-path is off. The ViT-B figures in Kim (2024) and Weimann and Conrad (2025) (`2.5e-5`, 100 epochs, extra pretraining corpora, AUC around 0.89–0.94) are not a target for this run.
 - A fine-tune of the temporal encoder is reported above. It uses learning rate `1e-4` for 20 epochs, which is a small-model guess, not the ViT-B rate in those papers.
 - Target embeddings are not LayerNormed before the loss. That I-JEPA variant (Assran et al., 2023) is commented in `ecg_jepa/models/jepa.py` and should be turned on only if `embed_std` collapses.
+- Default pretraining and the locked baselines use per-recording z-scoring. Dataset-level lead scale (Experiment B), the dual-timescale conv, class queries, and log-sum-exp fine-tunes use folds 1–8 statistics in millivolts instead. Those runs are reported in [Dataset-level scale](#dataset-level-scale) and are not subtracted from the z-scored table above.
 
 ## References
 

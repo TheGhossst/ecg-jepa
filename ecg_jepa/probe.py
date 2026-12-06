@@ -111,6 +111,22 @@ def extract_features(
     return torch.cat(features), torch.cat(labels)
 
 
+@torch.no_grad()
+def extract_tokens(
+    encoder: Encoder,
+    loader: DataLoader,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Cache every time token. The mean-pool probe keeps using `extract_features`."""
+    features: list[torch.Tensor] = []
+    labels: list[torch.Tensor] = []
+    for signals, target in loader:
+        tokens = encoder(signals.to(device, non_blocking=True))
+        features.append(tokens.cpu())
+        labels.append(target)
+    return torch.cat(features), torch.cat(labels)
+
+
 def train_head(
     train_x: torch.Tensor,
     train_y: torch.Tensor,

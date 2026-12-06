@@ -1,0 +1,91 @@
+{
+  "seeds": [
+    {
+      "seed": 0,
+      "ckpt": "checkpoints\\queries\\seed_0.pt",
+      "encoder": "checkpoints\\dataset_scale\\seed_0\\last.pt",
+      "test_auc": 0.8319702201985685,
+      "val_auc": 0.8495278316447799,
+      "best_epoch": 19,
+      "per_class": {
+        "NORM": 0.8921008488150642,
+        "MI": 0.7876732127096204,
+        "STTC": 0.8753452204775688,
+        "CD": 0.7900809294568061,
+        "HYP": 0.8146508895337834
+      },
+      "attention_off_diagonal": 0.9996911883354187
+    },
+    {
+      "seed": 1,
+      "ckpt": "checkpoints\\queries\\seed_1.pt",
+      "encoder": "checkpoints\\dataset_scale\\seed_1\\last.pt",
+      "test_auc": 0.8356034808587681,
+      "val_auc": 0.8513774642565792,
+      "best_epoch": 19,
+      "per_class": {
+        "NORM": 0.8904116269586019,
+        "MI": 0.7781884377758164,
+        "STTC": 0.8735563117119158,
+        "CD": 0.8019822504833024,
+        "HYP": 0.8338787773642041
+      },
+      "attention_off_diagonal": 0.9996291995048523
+    },
+    {
+      "seed": 2,
+      "ckpt": "checkpoints\\queries\\seed_2.pt",
+      "encoder": "checkpoints\\dataset_scale\\seed_2\\last.pt",
+      "test_auc": 0.8354261872250616,
+      "val_auc": 0.8546759428601151,
+      "best_epoch": 19,
+      "per_class": {
+        "NORM": 0.8919545448812541,
+        "MI": 0.7915578111209179,
+        "STTC": 0.8767198074433713,
+        "CD": 0.7971515958454949,
+        "HYP": 0.8197471768342691
+      },
+      "attention_off_diagonal": 0.9994980096817017
+    },
+    {
+      "seed": 3,
+      "ckpt": "checkpoints\\queries\\seed_3.pt",
+      "encoder": "checkpoints\\dataset_scale\\seed_3\\last.pt",
+      "test_auc": 0.8444446165762193,
+      "val_auc": 0.8588864667029112,
+      "best_epoch": 17,
+      "per_class": {
+        "NORM": 0.8964538112595171,
+        "MI": 0.7901820388349514,
+        "STTC": 0.8899597924728487,
+        "CD": 0.8145895720404837,
+        "HYP": 0.8310378682732951
+      },
+      "attention_off_diagonal": 0.9995865225791931
+    },
+    {
+      "seed": 4,
+      "ckpt": "checkpoints\\queries\\seed_4.pt",
+      "encoder": "checkpoints\\dataset_scale\\seed_4\\last.pt",
+      "test_auc": 0.8351221385118144,
+      "val_auc": 0.847861205438021,
+      "best_epoch": 19,
+      "per_class": {
+        "NORM": 0.8832889796982271,
+        "MI": 0.780536187113857,
+        "STTC": 0.8866269055083054,
+        "CD": 0.8067205090785035,
+        "HYP": 0.8184381111601792
+      },
+      "attention_off_diagonal": 0.999682605266571
+    }
+  ],
+  "summary": {
+    "n": 5,
+    "macro": "0.8365 \u00b1 0.0047",
+    "attention_off_diagonal": "0.9996 \u00b1 0.0001",
+    "input": "dataset_scale",
+    "encoder": "frozen"
+  }
+}

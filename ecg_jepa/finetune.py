@@ -33,17 +33,28 @@ WARMUP_EPOCHS = 1.0
 
 
 class EncoderClassifier(nn.Module):
-    """Mean-pool every time token, then a linear layer. The encoder is trained."""
+    """Linear head on encoder tokens. The encoder is trained.
 
-    def __init__(self, encoder: Encoder, n_classes: int):
+    `mean` averages every time token. That is the locked fine-tune.
+    `logsumexp` scores each token and lets one local patch mark the recording.
+    A constant token logit `c` becomes `c + log(T)` after the pool; the bias
+    can absorb that shift.
+    """
+
+    def __init__(self, encoder: Encoder, n_classes: int, pool: str = "mean"):
         super().__init__()
+        if pool not in ("mean", "logsumexp"):
+            raise ValueError(f"unknown pool {pool}")
         self.encoder = encoder
+        self.pool = pool
         width = encoder.norm.normalized_shape[0]
         self.head = nn.Linear(width, n_classes)
 
     def forward(self, signals: torch.Tensor) -> torch.Tensor:
         tokens = self.encoder(signals)
-        return self.head(tokens.mean(dim=1))
+        if self.pool == "mean":
+            return self.head(tokens.mean(dim=1))
+        return torch.logsumexp(self.head(tokens), dim=1)
 
 
 def unfreeze(encoder: Encoder) -> Encoder:
@@ -72,7 +83,7 @@ def temporal_checkpoint(seed: int) -> Path:
 
 @torch.no_grad()
 def score_split(
-    model: EncoderClassifier,
+    model: nn.Module,
     signals: torch.Tensor,
     labels: torch.Tensor,
     device: torch.device,
@@ -86,8 +97,8 @@ def score_split(
     return macro_auc(labels.numpy(), scores)
 
 
-def finetune_split(
-    encoder: Encoder,
+def fit_selected(
+    model: nn.Module,
     train_x: torch.Tensor,
     train_y: torch.Tensor,
     val_x: torch.Tensor,
@@ -97,11 +108,10 @@ def finetune_split(
     seed: int,
     device: torch.device,
     epochs: int = EPOCHS,
+    label: str = "finetune",
 ) -> dict:
-    """Train encoder and head. Fold 10 is scored only after the fold-9 choice."""
-    unfreeze(encoder)
-    set_seed(10_000 + seed)
-    model = EncoderClassifier(encoder, train_y.shape[1]).to(device)
+    """AdamW with the fine-tune schedule. Fold 10 is scored after the fold-9 choice."""
+    model = model.to(device)
     set_seed(seed)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     loss_fn = nn.BCEWithLogitsLoss()
@@ -136,7 +146,7 @@ def finetune_split(
         val_auc, _ = score_split(model, val_x, val_y, device)
         val_curve.append(val_auc)
         print(
-            f"finetune epoch {epoch} loss {running / max(seen, 1):.4f} val_auc {val_auc:.4f}",
+            f"{label} epoch {epoch} loss {running / max(seen, 1):.4f} val_auc {val_auc:.4f}",
             flush=True,
         )
         if val_auc > best_val:
@@ -154,6 +164,39 @@ def finetune_split(
         "per_class": {key: float(value) for key, value in per_class.items()},
         "val_curve": val_curve,
     }
+
+
+def finetune_split(
+    encoder: Encoder,
+    train_x: torch.Tensor,
+    train_y: torch.Tensor,
+    val_x: torch.Tensor,
+    val_y: torch.Tensor,
+    test_x: torch.Tensor,
+    test_y: torch.Tensor,
+    seed: int,
+    device: torch.device,
+    epochs: int = EPOCHS,
+    pool: str = "mean",
+    label: str = "finetune",
+) -> dict:
+    """Train encoder and head. Fold 10 is scored only after the fold-9 choice."""
+    unfreeze(encoder)
+    set_seed(10_000 + seed)
+    model = EncoderClassifier(encoder, train_y.shape[1], pool=pool)
+    return fit_selected(
+        model,
+        train_x,
+        train_y,
+        val_x,
+        val_y,
+        test_x,
+        test_y,
+        seed,
+        device,
+        epochs,
+        label,
+    )
 
 
 def results_path() -> Path:

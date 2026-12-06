@@ -38,7 +38,11 @@ from ecg_jepa.amplitude import (
     standardize,
     threshold_report,
 )
-from ecg_jepa.finetune import EncoderClassifier, finetune_split, unfreeze
+from ecg_jepa.finetune import EncoderClassifier, finetune_split, fit_selected, unfreeze
+from ecg_jepa.models.dual_conv import QRS_KERNELS, ST_KERNELS, DualScaleClassifier, receptive_field
+from ecg_jepa.models.queries import ClassQueries
+from ecg_jepa.queries import attention_off_diagonal, fit_queries
+from ecg_jepa.thresholds import best_threshold, operating_point, select_thresholds
 from ecg_jepa.hyp_voltage import (
     beats_embedding,
     hyp_bucket,
@@ -545,6 +549,172 @@ class CropTests(unittest.TestCase):
         self.assertTrue(passes_screen(0.814, 0.583, 0.814))
         self.assertFalse(passes_screen(0.813, 0.70, 0.814))
         self.assertFalse(passes_screen(0.90, 0.582, 0.814))
+
+
+def _balanced_labels(n: int) -> torch.Tensor:
+    labels = torch.zeros(n, 5)
+    labels[: n // 2] = 1.0
+    for column in range(labels.shape[1]):
+        labels[:, column] = labels[torch.randperm(n), column]
+    return labels
+
+
+class _ConstantEncoder(nn.Module):
+    """Emits one learned token repeated over time. `norm` matches EncoderClassifier."""
+
+    def __init__(self, n_tokens: int, dim: int):
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.token = nn.Parameter(torch.zeros(1, n_tokens, dim))
+
+    def forward(self, signals: torch.Tensor) -> torch.Tensor:
+        batch = signals.shape[0]
+        return self.token.expand(batch, -1, -1) + signals.new_zeros(())
+
+
+class PerformancePlanTests(unittest.TestCase):
+    def test_dual_scale_shape_fields_and_both_branches(self):
+        self.assertGreaterEqual(receptive_field(QRS_KERNELS), 8)
+        self.assertLessEqual(receptive_field(QRS_KERNELS), 12)
+        self.assertGreaterEqual(receptive_field(ST_KERNELS), 20)
+        self.assertLessEqual(receptive_field(ST_KERNELS), 40)
+        model = DualScaleClassifier()
+        signals = torch.randn(2, 8, 1000)
+        logits = model(signals)
+        self.assertEqual(tuple(logits.shape), (2, 5))
+        logits.sum().backward()
+        self.assertGreater(float(model.qrs.stem.weight.grad.abs().sum()), 0.0)
+        self.assertGreater(float(model.st.stem.weight.grad.abs().sum()), 0.0)
+
+    def test_dual_scale_epoch_is_the_best_fold9_score(self):
+        model = DualScaleClassifier(width=8)
+        train_x = torch.randn(16, 8, 200)
+        val_x = torch.randn(8, 8, 200)
+        test_x = torch.randn(8, 8, 200)
+        train_y = _balanced_labels(16)
+        val_y = _balanced_labels(8)
+        test_y = _balanced_labels(8)
+        result = fit_selected(
+            model,
+            train_x,
+            train_y,
+            val_x,
+            val_y,
+            test_x,
+            test_y,
+            seed=0,
+            device=torch.device("cpu"),
+            epochs=2,
+            label="dual-scale",
+        )
+        self.assertEqual(result["best_epoch"], max(range(2), key=result["val_curve"].__getitem__))
+
+    def test_logsumexp_adds_log_time_and_mean_pool_stays(self):
+        encoder = _ConstantEncoder(n_tokens=6, dim=4)
+        signals = torch.zeros(2, 8, 10)
+        mean_head = EncoderClassifier(encoder, 5, pool="mean")
+        mean_head.head.weight.data.zero_()
+        mean_head.head.bias.data.fill_(1.5)
+        self.assertTrue(torch.allclose(mean_head(signals), torch.full((2, 5), 1.5)))
+        local_head = EncoderClassifier(encoder, 5, pool="logsumexp")
+        local_head.head.weight.data.zero_()
+        local_head.head.bias.data.fill_(1.5)
+        expected = torch.full((2, 5), 1.5 + torch.log(torch.tensor(6.0)))
+        self.assertTrue(torch.allclose(local_head(signals), expected))
+        with self.assertRaises(ValueError):
+            EncoderClassifier(encoder, 5, pool="max")
+
+    def test_logsumexp_reaches_the_encoder(self):
+        cfg = _small_cfg(signal_length=40, patch_size=20, enc_dim=32, pred_dim=32)
+        encoder = unfreeze(JEPA(cfg).target_encoder)
+        model = EncoderClassifier(encoder, 5, pool="logsumexp")
+        logits = model(torch.randn(2, cfg.n_leads, cfg.signal_length))
+        self.assertEqual(tuple(logits.shape), (2, 5))
+        logits.sum().backward()
+        self.assertIsNotNone(encoder.patch_embed.proj.weight.grad)
+
+    def test_class_queries_attend_to_their_own_time(self):
+        model = ClassQueries(dim=4, n_classes=2)
+        tokens = torch.zeros(1, 2, 4)
+        tokens[0, 0, 0] = 1.0
+        tokens[0, 1, 1] = 1.0
+        with torch.no_grad():
+            model.query.zero_()
+            model.query[0, 0] = 1.0
+            model.query[1, 1] = 1.0
+        weights = model.attention(tokens).detach()
+        self.assertEqual(tuple(model(tokens).shape), (1, 2))
+        self.assertGreater(float(weights[0, 0, 0]), float(weights[0, 0, 1]))
+        self.assertGreater(float(weights[0, 1, 1]), float(weights[0, 1, 0]))
+        query = torch.nn.functional.normalize(ClassQueries(8, 5).query.detach(), dim=-1)
+        cosine = query @ query.T
+        off = (cosine.sum() - cosine.diag().sum()) / (5 * 4)
+        self.assertLess(float(off.abs()), 1e-4)
+
+    def test_query_fit_keeps_the_best_fold9_epoch(self):
+        train_x = torch.randn(32, 8, 16)
+        val_x = torch.randn(16, 8, 16)
+        test_x = torch.randn(16, 8, 16)
+        train_y = _balanced_labels(32)
+        val_y = _balanced_labels(16)
+        test_y = _balanced_labels(16)
+        _model, result = fit_queries(
+            train_x,
+            train_y,
+            val_x,
+            val_y,
+            test_x,
+            test_y,
+            seed=0,
+            device=torch.device("cpu"),
+            epochs=2,
+        )
+        self.assertEqual(result["best_epoch"], max(range(2), key=result["val_curve"].__getitem__))
+        self.assertGreaterEqual(result["attention_off_diagonal"], -1.0)
+        self.assertLessEqual(result["attention_off_diagonal"], 1.0)
+        separated = ClassQueries(4, 2)
+        with torch.no_grad():
+            separated.query.zero_()
+            separated.query[0, 0] = 20.0
+            separated.query[1, 1] = 20.0
+        tokens = torch.zeros(4, 2, 4)
+        tokens[:, 0, 0] = 1.0
+        tokens[:, 1, 1] = 1.0
+        self.assertLess(attention_off_diagonal(separated, tokens, torch.device("cpu")), 0.2)
+
+
+class ThresholdTests(unittest.TestCase):
+    def test_youden_picks_the_perfect_cut_and_breaks_ties_toward_half(self):
+        labels = np.array([1, 1, 0, 0])
+        scores = np.array([0.9, 0.8, 0.3, 0.2])
+        threshold, value = best_threshold(labels, scores, "youden")
+        self.assertAlmostEqual(threshold, 0.8)
+        self.assertAlmostEqual(value, 1.0)
+        tied = best_threshold(np.array([1, 0, 1, 0]), np.array([0.9, 0.7, 0.4, 0.1]), "youden")
+        self.assertAlmostEqual(tied[0], 0.4)
+        higher = best_threshold(np.array([1, 0, 1, 0]), np.array([0.7, 0.6, 0.3, 0.2]), "youden")
+        self.assertAlmostEqual(higher[0], 0.7)
+
+    def test_f1_cut_is_chosen_on_the_given_split_only(self):
+        labels = np.array([1, 1, 0, 0])
+        scores = np.array([0.9, 0.6, 0.4, 0.1])
+        threshold, value = best_threshold(labels, scores, "f1")
+        self.assertAlmostEqual(threshold, 0.6)
+        self.assertAlmostEqual(value, 1.0)
+        full = np.zeros((4, 5), dtype=np.float64)
+        full[:, 0] = labels
+        full_scores = np.zeros((4, 5), dtype=np.float64)
+        full_scores[:, 0] = scores
+        for column in range(1, 5):
+            full[:, column] = [1, 0, 1, 0]
+            full_scores[:, column] = [0.8, 0.2, 0.7, 0.1]
+        chosen = select_thresholds(full, full_scores, "f1")
+        self.assertAlmostEqual(chosen[0], 0.6)
+        point = operating_point(full, full_scores, chosen)
+        self.assertAlmostEqual(point["per_class"]["NORM"]["f1"], 1.0)
+        self.assertAlmostEqual(point["exact"], 1.0)
+        with self.assertRaises(ValueError):
+            best_threshold(np.array([1, 1, 1]), np.array([0.2, 0.4, 0.8]), "f1")
 
 
 if __name__ == "__main__":
