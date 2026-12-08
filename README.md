@@ -4,6 +4,8 @@ Learn useful ECG representations without labels. A context encoder sees the visi
 
 This repository is a small, testable core on [PTB-XL](https://physionet.org/content/ptb-xl/1.0.3/) version 1.0.3 (Wagner et al., 2020, 2022). It is not a port of ECG-JEPA (Kim, 2024) or of the JEPA pretraining study of Weimann and Conrad (2025).
 
+Classification uses the supervised ensemble in [Classifier](#classifier). The 250 ms JEPA above is the pretraining model. It is not extended for classification unless the tokenizer changes to patches of about 40–50 ms, or to a convolutional stem that keeps millivolt scale, or pretraining adds an external corpus such as MIMIC-IV-ECG.
+
 Planned work is tracked in [TODO.md](TODO.md). Pass/fail bars for the current scale and window experiments are in [RESEARCH.md](RESEARCH.md).
 
 ## Model
@@ -14,6 +16,28 @@ A stride-25 convolution turns the signal into 40 tokens. Each token is 250 ms ac
 
 Pretraining uses the official folds 1–8 and ignores diagnostic labels (Wagner et al., 2022). Fold 9 is for loss and embedding-std monitoring. Fold 10 is not loaded.
 
+## Classifier
+
+The classifier is ten supervised models trained from scratch on the dataset-level lead scale: five InceptionTime seeds and five ResNet1D seeds. Fold 9 chooses each epoch. Fold 10 is scored once. `predict` averages the ten sigmoid outputs. That average is one system, so it has no seed standard deviation.
+
+```bash
+python -m ecg_jepa.deeper --arch inception --data-dir dataset --seeds 0,1,2,3,4
+python -m ecg_jepa.deeper --arch resnet1d --data-dir dataset --seeds 0,1,2,3,4
+python -m ecg_jepa.predict --data-dir dataset --record records100/00000/00001_lr
+```
+
+Fold-10 AUC. The JEPA row is the fine-tuned 250 ms transformer. Strodthoff et al. (2021) is the published supervised ResNet on this label set.
+
+| Model | NORM | MI | STTC | CD | HYP | Macro |
+| --- | --- | --- | --- | --- | --- | --- |
+| JEPA, fine-tuned | 0.923 ± 0.004 | 0.859 ± 0.006 | 0.916 ± 0.003 | 0.878 ± 0.004 | 0.786 ± 0.004 | 0.872 ± 0.003 |
+| InceptionTime | 0.9460 ± 0.0023 | 0.9151 ± 0.0042 | 0.9344 ± 0.0013 | 0.9155 ± 0.0026 | 0.9027 ± 0.0041 | 0.9227 ± 0.0024 |
+| ResNet1D | 0.9449 ± 0.0022 | 0.9230 ± 0.0020 | 0.9308 ± 0.0008 | 0.9098 ± 0.0015 | 0.9003 ± 0.0016 | 0.9218 ± 0.0009 |
+| Ensemble of both | 0.9502 | 0.9286 | 0.9378 | 0.9206 | 0.9106 | 0.9296 |
+| resnet1d_wang (Strodthoff et al., 2021) | — | — | — | — | — | 0.930 ± 0.005 |
+
+The input is one recording in millivolts, leads I, II, V1–V6, cropped the same way as training. Each model sees the folds 1–8 lead scale stored in its checkpoint. The printout is five probabilities: `NORM`, `MI`, `STTC`, `CD`, `HYP`. `predict` does not turn those probabilities into yes/no calls, and it does not read `logs/thresholds.json`. That file holds fold-9 cutoffs for the earlier five-seed dual-scale conv. `--head checkpoints/run1/two_branch.pt` prints probabilities from the earlier amplitude head instead, again with no cutoff applied. The ensemble numbers are in `logs/supervised_ensemble.json`.
+
 ## Project layout
 
 ```
@@ -23,6 +47,8 @@ ecg_jepa/
   dataset_scale.py   # Experiment B: one lead scale from folds 1–8
   crops.py           # Experiment A: 2.5 s crops on a frozen encoder
   dual_scale.py      # supervised QRS/ST conv, dataset scale
+  deeper.py          # InceptionTime and ResNet1D training
+  baseline.py        # ten-model supervised ensemble
   queries.py         # five class queries on frozen dataset-scale tokens
   logsumexp.py       # fine-tune with log-sum-exp over time tokens
   thresholds.py      # per-class cutoffs and five-seed conv ensemble
@@ -33,6 +59,8 @@ ecg_jepa/
     jepa.py          # context/target encoders, predictor, EMA, loss
     transformer.py   # patch embed + transformer blocks
     dual_conv.py     # two-timescale conv classifier
+    inception.py     # InceptionTime classifier
+    resnet1d.py      # Wang ResNet1D classifier
     queries.py       # one attention query per superclass
 tests/
   test_jepa.py       # unit tests (synthetic data)
@@ -199,13 +227,9 @@ Concatenating the 24 features with the frozen embedding raises macro AUC by +0.0
 
 The two-branch head is +0.038 ± 0.003 above the embedding and +0.014 ± 0.002 above the linear concatenation, both on every seed. Pure HYP is 0.817 ± 0.009, in line with the amplitude-only head. `embed_std` on the existing pretrain stayed near 0.68, so target-embedding LayerNorm stays off. Cross-Pattern Attention (CroPA; Kim, 2024), a new mask schedule, and a larger encoder stay off as well.
 
-That head is the classifier. The amplitude run writes it beside the encoder as `two_branch.pt`: `checkpoints/run1/two_branch.pt` for seed 0, and `checkpoints/temporal/seed_<n>/two_branch.pt` for the others. The file holds the width-32 amplitude branch, the linear layer, and the mean and scale of the 24 millivolt features fit on folds 1–8. The encoder file is not rewritten.
+The amplitude run writes that head beside the encoder as `two_branch.pt`: `checkpoints/run1/two_branch.pt` for seed 0, and `checkpoints/temporal/seed_<n>/two_branch.pt` for the others. The file holds the width-32 amplitude branch, the linear layer, and the mean and scale of the 24 millivolt features fit on folds 1–8. The encoder file is not rewritten. Current scores come from the [classifier](#classifier). `python -m ecg_jepa.predict --head checkpoints/run1/two_branch.pt` still runs this head: the encoder sees each lead z-scored, and the amplitude branch sees peak, standard deviation, and peak-to-peak.
 
-```bash
-python -m ecg_jepa.predict --data-dir dataset --record records100/00000/00001_lr
-```
-
-The input is one recording in millivolts, leads I, II, V1–V6. It is cropped the same way as training. The encoder still sees each lead z-scored. The amplitude branch sees peak, standard deviation, and peak-to-peak, scaled with the statistics stored in the head. The printout is five sigmoid scores: `NORM`, `MI`, `STTC`, `CD`, `HYP`.
+The accuracy, F1, precision, and recall below are this two-branch head.
 
 A positive call is a score of at least 0.5 on that class. The threshold is fixed. Fold 9 still chooses the epoch. Fold-10 per-label accuracy and F1, five seeds:
 
@@ -278,7 +302,7 @@ Results land in `logs/logsumexp.json` when the run finishes.
 
 ### Thresholds on the dual-scale conv
 
-Macro AUC is threshold-free. For identification, each class can use its own cutoff chosen on fold 9. Rules are a fixed 0.5, F1 maximization, or Youden's J. A tie goes to the cutoff closest to 0.5, then to the higher cutoff. The five conv seeds can also be averaged in probability space; ensemble cutoffs are chosen on that average using fold 9 only.
+These cutoffs belong to the five-seed two-timescale conv, not to the ten-model classifier. `predict` does not load them. Macro AUC is threshold-free. For identification, each class can use its own cutoff chosen on fold 9 of that conv. Rules are a fixed 0.5, F1 maximization, or Youden's J. A tie goes to the cutoff closest to 0.5, then to the higher cutoff. The five conv seeds can also be averaged in probability space; those ensemble cutoffs are chosen on that average using fold 9 only.
 
 Five-seed exact-match accuracy (all five labels correct) and HYP recall:
 
@@ -288,7 +312,7 @@ Five-seed exact-match accuracy (all five labels correct) and HYP recall:
 | F1 on fold 9 | 0.549 ± 0.0044 | 0.627 ± 0.031 | 0.571 |
 | Youden on fold 9 | 0.453 ± 0.0076 | 0.799 ± 0.026 | 0.455 |
 
-The probability ensemble macro AUC on fold 10 is 0.914. Written to `logs/thresholds.json`.
+The five-conv probability average has fold-10 macro AUC 0.914. Written to `logs/thresholds.json`. The ten-model classifier average is the separate number in `logs/supervised_ensemble.json`.
 
 ```bash
 python -m ecg_jepa.thresholds
@@ -308,6 +332,7 @@ python -m unittest discover -s tests -v
 - A fine-tune of the temporal encoder is reported above. It uses learning rate `1e-4` for 20 epochs, which is a small-model guess, not the ViT-B rate in those papers.
 - Target embeddings are not LayerNormed before the loss. That I-JEPA variant (Assran et al., 2023) is commented in `ecg_jepa/models/jepa.py` and should be turned on only if `embed_std` collapses.
 - Default pretraining and the locked baselines use per-recording z-scoring. Dataset-level lead scale (Experiment B), the dual-timescale conv, class queries, and log-sum-exp fine-tunes use folds 1–8 statistics in millivolts instead. Those runs are reported in [Dataset-level scale](#dataset-level-scale) and are not subtracted from the z-scored table above.
+- The classifier is the InceptionTime and ResNet1D ensemble in [Classifier](#classifier). The 250 ms JEPA is the pretraining model. It is not extended for classification unless the patches are about 40–50 ms, the stem keeps millivolt scale, or pretraining adds an external corpus such as MIMIC-IV-ECG.
 
 ## References
 

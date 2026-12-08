@@ -40,6 +40,9 @@ from ecg_jepa.amplitude import (
 )
 from ecg_jepa.finetune import EncoderClassifier, finetune_split, fit_selected, unfreeze
 from ecg_jepa.models.dual_conv import QRS_KERNELS, ST_KERNELS, DualScaleClassifier, receptive_field
+from ecg_jepa.models.inception import InceptionTime
+from ecg_jepa.models.resnet1d import ResNet1d
+from ecg_jepa.baseline import average_probabilities, load_supervised, scale_recording
 from ecg_jepa.models.queries import ClassQueries
 from ecg_jepa.queries import attention_off_diagonal, fit_queries
 from ecg_jepa.thresholds import best_threshold, operating_point, select_thresholds
@@ -53,12 +56,15 @@ from ecg_jepa.hyp_voltage import (
 from ecg_jepa.low_label import budget_count, budget_indices, clears_seed_spread
 from ecg_jepa.crops import EVAL_STARTS, crop_decision, patch_aligned_starts
 from ecg_jepa.dataset_scale import passes_screen
+from ecg_jepa.models.dual_jepa import DualJEPA, DualStem
 from ecg_jepa.models.transformer import Encoder
 from ecg_jepa.models.jepa import (
     JEPA,
     block_length_bounds,
     ema_momentum,
     ema_update,
+    hinge_is_idle,
+    sample_halo_mask,
     sample_multiblock_mask,
 )
 from ecg_jepa.train import run, set_seed
@@ -248,6 +254,79 @@ class JEPATests(unittest.TestCase):
         self.assertGreaterEqual(int(mask.numel()), low)
         self.assertLessEqual(int(mask.numel()), min(40 - 1, 4 * high))
         self.assertTrue(torch.equal(mask, torch.sort(mask).values))
+
+    def test_halo_centers_are_hidden_with_both_neighbors(self):
+        torch.manual_seed(0)
+        keep, hole, centers = sample_halo_mask(40, 0.6, 0.7, torch.device("cpu"))
+        self.assertGreater(int(keep.numel()), 0)
+        self.assertTrue(set(keep.tolist()).isdisjoint(hole.tolist()))
+        self.assertEqual(set(keep.tolist()) | set(hole.tolist()), set(range(40)))
+        self.assertGreater(int(centers.numel()), 0)
+        for center in centers.tolist():
+            self.assertIn(center - 1, hole.tolist())
+            self.assertIn(center + 1, hole.tolist())
+            self.assertNotIn(center, keep.tolist())
+            self.assertNotIn(center - 1, keep.tolist())
+            self.assertNotIn(center + 1, keep.tolist())
+        occupied = []
+        for center in centers.tolist():
+            span = {center - 1, center, center + 1}
+            for earlier in occupied:
+                self.assertTrue(span.isdisjoint(earlier))
+            occupied.append(span)
+
+    def test_halo_loss_uses_centers_and_a_blind_teacher(self):
+        cfg = _small_cfg(signal_length=80, patch_size=10, mask_mode="halo")
+        model = JEPA(cfg)
+        signal = torch.ones(2, cfg.n_leads, cfg.signal_length)
+        seen: list[torch.Tensor] = []
+        target_forward = model.target_encoder.forward
+
+        def spy(x, keep_idx=None, patch_offset=0):
+            seen.append(x.detach().clone())
+            return target_forward(x, keep_idx, patch_offset)
+
+        model.target_encoder.forward = spy
+        out = model(signal)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(out.pred.shape[1], out.center_idx.numel())
+        self.assertLess(out.pred.shape[1], out.mask_idx.numel())
+        self.assertIsNotNone(out.hinge)
+        self.assertLessEqual(float(out.hinge), float(out.plain_l1) + 1e-5)
+        center = int(out.center_idx[0])
+        start = center * cfg.patch_size
+        self.assertGreater(float(seen[0][:, :, start : start + cfg.patch_size].abs().sum()), 0.0)
+        self.assertEqual(float(seen[1][:, :, start : start + cfg.patch_size].abs().sum()), 0.0)
+        neighbor = (center - 1) * cfg.patch_size
+        self.assertGreater(float(seen[1][:, :, neighbor : neighbor + cfg.patch_size].abs().sum()), 0.0)
+        out.loss.backward()
+        self.assertIsNotNone(model.context_encoder.patch_embed.proj.weight.grad)
+        self.assertTrue(all(parameter.grad is None for parameter in model.target_encoder.parameters()))
+
+    def test_hinge_idle_means_the_fill_is_not_harder(self):
+        self.assertTrue(hinge_is_idle(1.0, 1.0))
+        self.assertFalse(hinge_is_idle(0.2, 1.0))
+
+    def test_dual_stem_bins_do_not_leak_and_cross_stream_runs(self):
+        with self.assertRaises(ValueError):
+            DualStem(8, 25, 16, qrs_kernel=11, st_kernel=39)
+        stem = DualStem(8, 25, 16, qrs_kernel=11, st_kernel=25)
+        quiet = torch.zeros(1, 8, 1000)
+        spiked = quiet.clone()
+        spiked[:, :, 25:50] = 1
+        quiet_qrs, quiet_st = stem(quiet)
+        spiked_qrs, spiked_st = stem(spiked)
+        self.assertTrue(torch.allclose(quiet_qrs[:, 0], spiked_qrs[:, 0]))
+        self.assertTrue(torch.allclose(quiet_st[:, 0], spiked_st[:, 0]))
+        self.assertFalse(torch.allclose(quiet_st[:, 1], spiked_st[:, 1]))
+        cfg = _small_cfg(signal_length=80, patch_size=10, stem="dual", qrs_kernel=5, st_kernel=10)
+        batch = torch.randn(2, cfg.n_leads, cfg.signal_length)
+        for coupling in ("same", "cross"):
+            cfg.stream_coupling = coupling
+            out = DualJEPA(cfg)(batch)
+            self.assertEqual(out.pred.shape[1], out.mask_idx.numel())
+            self.assertEqual(out.pred.shape[-1], cfg.enc_dim * 2)
+            out.loss.backward()
 
     def test_multiblock_model_predicts_only_masked_times(self):
         cfg = _small_cfg(mask_mode="multiblock")
@@ -715,6 +794,48 @@ class ThresholdTests(unittest.TestCase):
         self.assertAlmostEqual(point["exact"], 1.0)
         with self.assertRaises(ValueError):
             best_threshold(np.array([1, 1, 1]), np.array([0.2, 0.4, 0.8]), "f1")
+
+
+class DeeperModelTests(unittest.TestCase):
+    def test_inception_and_resnet_keep_the_recording_length(self):
+        signals = torch.randn(2, 8, 1000)
+        inception = InceptionTime()
+        resnet = ResNet1d()
+        for model in (inception, resnet):
+            logits = model(signals)
+            self.assertEqual(tuple(logits.shape), (2, 5))
+            logits.sum().backward()
+        self.assertGreater(float(inception.modules_[0].convs[0].weight.grad.abs().sum()), 0.0)
+        self.assertGreater(float(resnet.blocks[0].net[0].conv.weight.grad.abs().sum()), 0.0)
+        self.assertEqual(inception.modules_[0](signals).shape[-1], 1000)
+        self.assertEqual(resnet.blocks[0](signals).shape[-1], 1000)
+
+    def test_supervised_baseline_keeps_millivolts_and_averages_seeds(self):
+        signal = np.full((8, 10), 2.0, dtype=np.float32)
+        scaled = scale_recording(signal, np.zeros(8), np.full(8, 2.0), signal_length=10)
+        self.assertTrue(torch.equal(scaled, torch.ones(8, 10)))
+        averaged = average_probabilities(
+            [np.array([0.2, 0.4, 0.6, 0.8, 1.0]), np.array([0.0, 0.2, 0.4, 0.6, 0.8])]
+        )
+        self.assertTrue(np.allclose(averaged, [0.1, 0.3, 0.5, 0.7, 0.9]))
+        model = ResNet1d().eval()
+        signals = torch.randn(1, 8, 64)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "seed_0.pt"
+            torch.save(
+                {
+                    "architecture": "resnet1d",
+                    "model": model.state_dict(),
+                    "n_leads": 8,
+                    "n_classes": 5,
+                    "lead_mean": torch.zeros(8),
+                    "lead_std": torch.ones(8),
+                },
+                path,
+            )
+            loaded, _, _ = load_supervised(path, torch.device("cpu"))
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(model(signals), loaded(signals), atol=1e-5))
 
 
 if __name__ == "__main__":

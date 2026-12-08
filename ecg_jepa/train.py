@@ -17,7 +17,7 @@ import torch
 
 from ecg_jepa.config import Config
 from ecg_jepa.data.ptbxl import make_dataloader
-from ecg_jepa.models.jepa import JEPA, ema_momentum, ema_update
+from ecg_jepa.models.jepa import JEPA, ema_momentum, ema_update, hinge_is_idle
 
 
 def set_seed(seed: int) -> None:
@@ -103,6 +103,16 @@ def _load_training_state(
     return step, float(blob["loss"])
 
 
+def build_jepa(cfg: Config) -> JEPA:
+    if cfg.stem == "dual":
+        from ecg_jepa.models.dual_jepa import DualJEPA
+
+        return DualJEPA(cfg)
+    if cfg.stem != "single":
+        raise ValueError(f"unknown stem {cfg.stem}")
+    return JEPA(cfg)
+
+
 def run(
     cfg: Config,
     data_dir: str | None = None,
@@ -128,7 +138,7 @@ def run(
     total_steps = cfg.epochs * steps_per_epoch
     warmup_steps = int(cfg.warmup_epochs * steps_per_epoch)
 
-    model = JEPA(cfg).to(torch_device)
+    model = build_jepa(cfg).to(torch_device)
     optimizer = torch.optim.AdamW(
         list(model.context_encoder.parameters()) + list(model.predictor.parameters()),
         lr=cfg.lr,
@@ -148,6 +158,9 @@ def run(
     model.train()
 
     for epoch in range(start_epoch, cfg.epochs):
+        hinge_total = 0.0
+        l1_total = 0.0
+        hinge_steps = 0
         for batch in train_loader:
             if max_steps is not None and step >= max_steps:
                 stopped_early = True
@@ -162,13 +175,32 @@ def run(
             momentum = ema_momentum(step, total_steps, cfg.ema_start, cfg.ema_end)
             ema_update(model.target_encoder, model.context_encoder, momentum)
             last_loss = out.loss.item()
+            if out.hinge is not None and out.plain_l1 is not None:
+                hinge_total += float(out.hinge)
+                l1_total += float(out.plain_l1)
+                hinge_steps += 1
             if step % cfg.log_every == 0:
+                extra = ""
+                if out.hinge is not None and out.plain_l1 is not None:
+                    extra = f" hinge {float(out.hinge):.4f} l1 {float(out.plain_l1):.4f}"
                 print(
                     f"step {step} epoch {epoch} loss {last_loss:.4f} "
-                    f"embed_std {out.embed_std.item():.4f} lr {lr:.6e} ema {momentum:.6f}",
+                    f"embed_std {out.embed_std.item():.4f} lr {lr:.6e} ema {momentum:.6f}{extra}",
                     flush=True,
                 )
             step += 1
+        if hinge_steps and epoch == start_epoch:
+            hinge_mean = hinge_total / hinge_steps
+            l1_mean = l1_total / hinge_steps
+            idle = hinge_is_idle(hinge_mean, l1_mean)
+            print(
+                f"halo epoch {epoch} hinge {hinge_mean:.4f} l1 {l1_mean:.4f} "
+                f"idle {str(idle).lower()}",
+                flush=True,
+            )
+            if idle:
+                print("hinge matches plain L1, so the 250 ms hole is not a harder task. stopping.", flush=True)
+                stopped_early = True
         if stopped_early:
             break
         val_loss, val_std = evaluate(model, val_loader, torch_device, val_batches)
@@ -202,6 +234,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ckpt-dir", default=cfg.ckpt_dir)
     parser.add_argument("--seed", type=int, default=cfg.seed)
     parser.add_argument("--device", default=None)
+    parser.add_argument("--mask-mode", default=cfg.mask_mode, choices=("random", "multiblock", "halo"))
+    parser.add_argument("--stem", default=cfg.stem, choices=("single", "dual"))
+    parser.add_argument("--coupling", default=cfg.stream_coupling, choices=("same", "cross"))
+    parser.add_argument("--dataset-scale", action="store_true", help="use the folds 1-8 lead scale instead of per-record z-score")
+    parser.add_argument("--resume", type=Path, default=None, help="epoch checkpoint to continue from")
     return parser.parse_args()
 
 
@@ -213,15 +250,27 @@ def main() -> None:
         lr=args.lr,
         ckpt_dir=args.ckpt_dir,
         seed=args.seed,
+        mask_mode=args.mask_mode,
+        stem=args.stem,
+        stream_coupling=args.coupling,
     )
     if not args.synthetic and not args.data_dir:
         raise SystemExit("pass --data-dir PATH_TO_PTBXL or --synthetic")
+    lead_scale = None
+    if args.dataset_scale:
+        if args.synthetic:
+            raise SystemExit("--dataset-scale needs a PTB-XL --data-dir")
+        from ecg_jepa.dataset_scale import fit_lead_scale
+
+        lead_scale = fit_lead_scale(args.data_dir, cfg.signal_length)
     path = run(
         cfg,
         data_dir=args.data_dir,
         synthetic=args.synthetic,
         max_steps=args.max_steps,
         device=args.device,
+        lead_scale=lead_scale,
+        resume_from=args.resume,
     )
     print(f"wrote {path}", flush=True)
 

@@ -19,7 +19,6 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from ecg_jepa.config import Config
 from ecg_jepa.data.ptbxl import PTBXLLabeledDataset, SPLIT_FOLDS, SUPERCLASSES
-from ecg_jepa.models.jepa import JEPA
 from ecg_jepa.models.transformer import Encoder
 from ecg_jepa.train import learning_rate, set_seed
 
@@ -65,7 +64,9 @@ def config_from_checkpoint(blob: dict) -> Config:
 def load_target_encoder(ckpt: Path, device: torch.device) -> tuple[Encoder, Config]:
     blob = torch.load(ckpt, map_location="cpu", weights_only=False)
     cfg = config_from_checkpoint(blob)
-    model = JEPA(cfg)
+    from ecg_jepa.train import build_jepa
+
+    model = build_jepa(cfg)
     model.target_encoder.load_state_dict(blob["target_encoder"])
     encoder = model.target_encoder.to(device)
     encoder.eval()
@@ -74,7 +75,9 @@ def load_target_encoder(ckpt: Path, device: torch.device) -> tuple[Encoder, Conf
 
 def fresh_target_encoder(cfg: Config, device: torch.device, seed: int) -> Encoder:
     set_seed(seed)
-    encoder = JEPA(cfg).target_encoder.to(device)
+    from ecg_jepa.train import build_jepa
+
+    encoder = build_jepa(cfg).target_encoder.to(device)
     encoder.eval()
     return encoder
 

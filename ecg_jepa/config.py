@@ -25,7 +25,14 @@ class Config:
     mask_ratio_min: float = 0.6
     mask_ratio_max: float = 0.7
     # random: independent time indices. multiblock: 4 overlapping spans.
+    # halo: non-overlapping 3-token holes, loss only at the center.
     mask_mode: str = "random"
+    # single: one 250 ms stem. dual: QRS and ST stems on the same grid.
+    stem: str = "single"
+    # same: each stream predicts itself. cross: QRS context predicts ST, and the reverse.
+    stream_coupling: str = "same"
+    qrs_kernel: int = 11
+    st_kernel: int = 25
     multiblock_count: int = 4
     multiblock_ratio_min: float = 0.175
     multiblock_ratio_max: float = 0.225

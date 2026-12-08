@@ -36,6 +36,11 @@ class JEPAOutput:
     target: torch.Tensor
     keep_idx: torch.Tensor
     mask_idx: torch.Tensor
+    # Halo only. plain_l1 is the center match. hinge is the excess over the
+    # neighbor interpolant. Both are detached.
+    plain_l1: torch.Tensor | None = None
+    hinge: torch.Tensor | None = None
+    center_idx: torch.Tensor | None = None
 
 
 class Predictor(nn.Module):
@@ -126,6 +131,60 @@ def sample_multiblock_mask(
     return index[~masked], index[masked]
 
 
+def sample_halo_mask(
+    n_patches: int,
+    ratio_min: float,
+    ratio_max: float,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Non-overlapping 3-token holes. Returns keep, hole, and centers.
+
+    A center is used only when both neighbors exist. Those three indices go
+    in the hole and nowhere else. Keep is whatever remains, and it is never
+    empty. The predictor sees the hole. The loss is applied at the centers.
+    """
+    if n_patches < 3:
+        raise ValueError(f"halo mask needs at least 3 tokens, got {n_patches}")
+    ratio = torch.empty((), device=device).uniform_(ratio_min, ratio_max).item()
+    n_mask = int(round(ratio * n_patches))
+    n_mask = min(max(n_mask, 1), n_patches - 1)
+    hole = torch.zeros(n_patches, dtype=torch.bool, device=device)
+    order = torch.randperm(n_patches - 2, device=device) + 1
+    chosen: list[int] = []
+    for center in order.tolist():
+        if bool(hole[center - 1] or hole[center] or hole[center + 1]):
+            continue
+        if n_patches - int(hole.sum()) - 3 < 1:
+            continue
+        hole[center - 1 : center + 2] = True
+        chosen.append(int(center))
+        if int(hole.sum()) >= n_mask:
+            break
+    if not chosen:
+        raise RuntimeError(f"halo mask could not leave a visible token in {n_patches} patches")
+    centers = torch.tensor(sorted(chosen), dtype=torch.long, device=device)
+    index = torch.arange(n_patches, device=device)
+    return index[~hole], index[hole], centers
+
+
+def zero_patch_samples(signal: torch.Tensor, centers: torch.Tensor, patch_size: int) -> torch.Tensor:
+    """Copy `signal` with each center token's samples set to zero.
+
+    Patches do not overlap, so a neighbor token keeps its own samples. The
+    teacher that builds the interpolant then cannot read the center through
+    attention, because that token's content is gone.
+    """
+    blinded = signal.clone()
+    if centers.numel() == 0:
+        return blinded
+    span = torch.zeros(signal.shape[-1], dtype=torch.bool, device=signal.device)
+    for center in centers.tolist():
+        start = int(center) * patch_size
+        span[start : start + patch_size] = True
+    blinded[..., span] = 0
+    return blinded
+
+
 def sample_time_mask(
     n_patches: int,
     ratio_min: float,
@@ -149,6 +208,17 @@ def ema_update(target: nn.Module, online: nn.Module, momentum: float) -> None:
         p_t.data.mul_(momentum).add_(p_o.data, alpha=1.0 - momentum)
 
 
+def hinge_is_idle(hinge: float, plain_l1: float, ratio: float = 0.95) -> bool:
+    """True when the neighbor fill is not a harder target than the teacher match.
+
+    A hinge that sits on top of the plain loss means the interpolant error is
+    about zero, so training is only the hole mask.
+    """
+    if plain_l1 <= 1e-8:
+        return True
+    return hinge >= ratio * plain_l1
+
+
 def ema_momentum(step: int, total_steps: int, ema_start: float, ema_end: float) -> float:
     """Linear ramp used by Kim et al. Appendix B. `step` is the iteration index."""
     if total_steps <= 0:
@@ -166,8 +236,11 @@ class JEPA(nn.Module):
         self.multiblock_count = cfg.multiblock_count
         self.multiblock_ratio_min = cfg.multiblock_ratio_min
         self.multiblock_ratio_max = cfg.multiblock_ratio_max
-        if self.mask_mode not in ("random", "multiblock"):
+        if self.mask_mode not in ("random", "multiblock", "halo"):
             raise ValueError(f"unknown mask_mode {self.mask_mode}")
+        if self.mask_mode == "halo" and cfg.token_mode != "temporal":
+            raise ValueError("halo mask is defined on the temporal token grid")
+        self.patch_size = cfg.patch_size
         encoder_kwargs = dict(
             n_leads=cfg.n_leads,
             n_patches=cfg.n_patches,
@@ -199,6 +272,40 @@ class JEPA(nn.Module):
         self.target_encoder.eval()
         return self
 
+    def _halo_loss(
+        self,
+        signal: torch.Tensor,
+        keep_idx: torch.Tensor,
+        hole_idx: torch.Tensor,
+        centers: torch.Tensor,
+    ) -> JEPAOutput:
+        context = self.context_encoder(signal, keep_idx)
+        with torch.no_grad():
+            target_tokens = self.target_encoder(signal)
+            blinded = zero_patch_samples(signal, centers, self.patch_size)
+            blind_tokens = self.target_encoder(blinded)
+        pred_hole = self.predictor(context, keep_idx, hole_idx, self.n_patches)
+        slots = torch.searchsorted(hole_idx, centers)
+        pred = pred_hole.index_select(1, slots)
+        target = target_tokens.index_select(1, centers)
+        left = blind_tokens.index_select(1, centers - 1)
+        right = blind_tokens.index_select(1, centers + 1)
+        interpolant = 0.5 * (left + right)
+        error = F.smooth_l1_loss(pred, target, reduction="none").mean(dim=-1)
+        baseline = F.smooth_l1_loss(interpolant, target, reduction="none").mean(dim=-1)
+        hinge = F.relu(error - baseline)
+        return JEPAOutput(
+            loss=hinge.mean(),
+            embed_std=target_tokens.std(dim=0, unbiased=False).mean(),
+            pred=pred,
+            target=target,
+            keep_idx=keep_idx,
+            mask_idx=hole_idx,
+            plain_l1=error.mean().detach(),
+            hinge=hinge.mean().detach(),
+            center_idx=centers,
+        )
+
     def forward(self, x: torch.Tensor) -> JEPAOutput:
         if self.mask_mode == "multiblock":
             keep_idx, mask_idx = sample_multiblock_mask(
@@ -208,6 +315,15 @@ class JEPA(nn.Module):
                 self.multiblock_ratio_max,
                 x.device,
             )
+            centers = None
+        elif self.mask_mode == "halo":
+            keep_idx, mask_idx, centers = sample_halo_mask(
+                self.n_patches,
+                self.mask_ratio_min,
+                self.mask_ratio_max,
+                x.device,
+            )
+            return self._halo_loss(x, keep_idx, mask_idx, centers)
         else:
             keep_idx, mask_idx = sample_time_mask(
                 self.n_patches,
@@ -215,6 +331,7 @@ class JEPA(nn.Module):
                 self.mask_ratio_max,
                 x.device,
             )
+            centers = None
         context = self.context_encoder(x, keep_idx)
         with torch.no_grad():
             target_tokens = self.target_encoder(x)
@@ -232,4 +349,5 @@ class JEPA(nn.Module):
             target=target,
             keep_idx=keep_idx,
             mask_idx=mask_idx,
+            center_idx=centers,
         )
